@@ -347,6 +347,15 @@ ngx_http_modsecurity_append_request_body_file(ngx_http_request_t *r,
             break;
         }
 
+        if (rc < 0) {
+            /*
+             * The headers are out and the intervention cannot be applied:
+             * the caller closes the request, as for an in-memory body.
+             */
+            rc = NGX_ERROR;
+            break;
+        }
+
         rc = NGX_OK;
     }
 
@@ -393,9 +402,10 @@ ngx_http_modsecurity_internal_error(ngx_http_request_t *r,
 
 
 /*
- * msc_process_connection(), msc_process_uri() and
- * msc_process_request_headers() return 1 when they processed the phase and
- * 0 when they failed; no other value is defined.  Anything but 1 means the
+ * msc_process_connection(), msc_process_uri(),
+ * msc_process_request_headers() and msc_process_request_body() return 1
+ * when they processed the phase and 0 when they failed; no other value is
+ * defined.  Anything but 1 means the
  * request was not inspected, so it must not be served.  A rule of the phase
  * may have matched before the failure: enforce its intervention, with its
  * message, status and Location, on an error page too, as that is not served
@@ -434,6 +444,33 @@ ngx_http_modsecurity_request_phase_failed(ngx_http_request_t *r,
 
 
 /*
+ * Maps a ngx_http_modsecurity_process_intervention() result to an access
+ * handler return code. 0 means "nothing to do"; anything else marks the
+ * transaction as finished (so later filters don't re-run the WAF on it) and
+ * yields either the intervention's own status, through
+ * ngx_http_modsecurity_access_intervention(), or, for -1 (headers already
+ * sent, cannot intervene), NGX_ERROR, which closes the request: no 500 can
+ * follow headers that went out.
+ */
+static ngx_int_t
+ngx_http_modsecurity_intervention_rc(ngx_http_request_t *r,
+    ngx_http_modsecurity_ctx_t *ctx, ngx_int_t ret)
+{
+    if (ret == 0) {
+        return 0;
+    }
+
+    ctx->intervention_triggered = 1;
+
+    if (ret < 0) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_modsecurity_access_intervention(r, ret);
+}
+
+
+/*
  * Runs the request phases, 1 and 2, of the transaction.  It is entered
  * again after an NGX_DONE, from the phase it returned it in: when the
  * request body arrives, ngx_http_modsecurity_request_read() resumes the
@@ -447,6 +484,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     ngx_uint_t fallback)
 {
 
+    ngx_int_t                     rc;
     ngx_pool_t                   *old_pool;
     ngx_http_modsecurity_ctx_t   *ctx;
     ngx_http_modsecurity_conf_t  *mcf;
@@ -621,8 +659,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
          */
         dd("Processing intervention with the connection information filled in");
         ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
-        if (ret > 0) {
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
 
         const char *http_version;
@@ -751,8 +790,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
         dd("Processing intervention with the transaction information filled in (uri, method and version)");
         ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
-        if (ret > 0) {
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
 
         /**
@@ -817,8 +857,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
         }
         dd("Processing intervention with the request headers information filled in");
         ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 1);
-        if (ret > 0) {
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
         }
 
         ctx->request_headers_processed = 1;
@@ -930,8 +971,6 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 
     if (ctx->body_requested == 0)
     {
-        ngx_int_t rc = NGX_OK;
-
         ctx->body_requested = 1;
 
         dd("asking for the request body, if any. Count: %d",
@@ -994,6 +1033,7 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
     if (ctx->waiting_more_body == 0)
     {
         int ret = 0;
+        int processed;
 
         dd("request body is ready to be processed");
 
@@ -1113,9 +1153,9 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
              * replace or clear it.
              */
             ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
-            if (ret > 0) {
-                ctx->intervention_triggered = 1;
-                return ngx_http_modsecurity_access_intervention(r, ret);
+            rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+            if (rc != 0) {
+                return rc;
             }
 
             if (chain->buf->last_buf) {
@@ -1134,14 +1174,25 @@ ngx_http_modsecurity_request_phases(ngx_http_request_t *r,
 /* XXX: once more -- is body can be modified ?  content-length need to be adjusted ? */
 
         old_pool = ngx_http_modsecurity_pcre_malloc_init(r->pool);
-        msc_process_request_body(ctx->modsec_transaction);
-        ctx->request_body_processed = 1;
+        processed = msc_process_request_body(ctx->modsec_transaction);
         ngx_http_modsecurity_pcre_malloc_done(old_pool);
+        ctx->request_body_processed = 1;
 
+        /*
+         * An intervention the rules asked for comes first, even if the
+         * phase also reported a failure: it carries the rule's status and
+         * goes through error_page like any other.
+         */
         ret = ngx_http_modsecurity_access_process_intervention(r, ctx, 0);
-        if (ret > 0) {
-            ctx->intervention_triggered = 1;
-            return ngx_http_modsecurity_access_intervention(r, ret);
+        rc = ngx_http_modsecurity_intervention_rc(r, ctx, ret);
+        if (rc != 0) {
+            return rc;
+        }
+
+        if (processed != 1) {
+            return ngx_http_modsecurity_request_phase_failed(r, ctx,
+                                                             "request body",
+                                                             processed);
         }
     }
 
